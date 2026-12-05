@@ -4,18 +4,21 @@ export class AppError extends Error {
   public readonly statusCode: number;
   public readonly code: string;
   public readonly details?: Record<string, string>;
+  public readonly retryAfterSeconds?: number;
 
   constructor(
     message: string,
     statusCode = 500,
     code = 'INTERNAL_ERROR',
-    details?: Record<string, string>
+    details?: Record<string, string>,
+    retryAfterSeconds?: number
   ) {
     super(message);
     this.name = 'AppError';
     this.statusCode = statusCode;
     this.code = code;
     this.details = details;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -43,12 +46,18 @@ export function errorHandler(
   _next: NextFunction
 ): void {
   if (err instanceof AppError) {
+    if (typeof err.retryAfterSeconds === 'number' && err.retryAfterSeconds > 0) {
+      res.setHeader('Retry-After', String(Math.ceil(err.retryAfterSeconds)));
+    }
     res.status(err.statusCode).json({
       ok: false,
       error: {
         code: err.code,
         message: err.message,
         ...(err.details ? { details: err.details } : {}),
+        ...(typeof err.retryAfterSeconds === 'number' && err.retryAfterSeconds > 0
+          ? { retryAfterSeconds: Math.ceil(err.retryAfterSeconds) }
+          : {}),
       },
       timestamp: new Date().toISOString(),
     });

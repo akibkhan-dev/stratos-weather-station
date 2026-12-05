@@ -6,14 +6,47 @@ const BIGDATACLOUD_REVERSE_URL = 'https://api.bigdatacloud.net/data/reverse-geoc
 const NOMINATIM_REVERSE_URL = 'https://nominatim.openstreetmap.org/reverse';
 
 const FETCH_TIMEOUT_MS = 8500;
-const CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes short in-memory cache to avoid redundant upstream bursts
+const FORECAST_FRESH_TTL_MS = 10 * 60 * 1000; // 10 minutes fresh cache (matches Open-Meteo model update cadence)
+const FORECAST_STALE_TTL_MS = 6 * 60 * 60 * 1000; // Retain cached data up to 6 hours for 429/outage fallback
+const MIN_FORCE_REFRESH_INTERVAL_MS = 60 * 1000; // Prevent repeated manual refreshes from spamming upstream
+const GEOCODE_FRESH_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours fresh geocode cache
+const GEOCODE_STALE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days stale geocode fallback
+const REVERSE_GEOCODE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours reverse geocode cache
+
+const MAX_FORECAST_CACHE_ENTRIES = 128;
+const MAX_GEOCODE_CACHE_ENTRIES = 256;
+const MAX_REVERSE_CACHE_ENTRIES = 256;
+
+const MAX_UPSTREAM_RETRIES = 2;
+const BASE_BACKOFF_MS = 800;
+const MAX_INLINE_RETRY_WAIT_MS = 3500;
+const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 25 * 1000;
+const MAX_RATE_LIMIT_COOLDOWN_MS = 120 * 1000;
 
 interface CacheEntry<T> {
-  expiresAt: number;
+  cachedAt: number;
+  freshExpiresAt: number;
+  staleExpiresAt: number;
   data: T;
 }
 
 const forecastCache = new Map<string, CacheEntry<NormalizedWeatherBundle>>();
+const geocodeCache = new Map<string, CacheEntry<ResolvedLocation[]>>();
+const reverseGeocodeCache = new Map<string, CacheEntry<ResolvedLocation>>();
+
+// In-flight request coalescing maps so concurrent callers share a single upstream request
+const inFlightForecasts = new Map<string, Promise<NormalizedWeatherBundle>>();
+const inFlightGeocodes = new Map<string, Promise<ResolvedLocation[]>>();
+const inFlightReverseGeocodes = new Map<string, Promise<ResolvedLocation>>();
+
+// Tracks per-host upstream rate-limit cooldown windows (keyed by hostname)
+const hostCooldownUntil = new Map<string, number>();
+
+export interface WeatherCacheInfo {
+  cached: boolean;
+  stale: boolean;
+  notice?: string;
+}
 
 export interface ResolvedLocation {
   name: string;
@@ -94,6 +127,7 @@ export interface NormalizedWeatherBundle {
   hourly: HourlyPoint[];
   daily: DailyPoint[];
   alerts: WeatherAlert[];
+  cacheInfo?: WeatherCacheInfo;
 }
 
 export function validateCoordinates(latRaw: unknown, lonRaw: unknown): { lat: number; lon: number } {
@@ -110,38 +144,177 @@ export function validateCoordinates(latRaw: unknown, lonRaw: unknown): { lat: nu
   return { lat, lon };
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseRetryAfterMs(headerValue: string | null): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+
+  // Numeric delta-seconds format (e.g. "30")
+  if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(Math.max(Math.round(seconds * 1000), 500), MAX_RATE_LIMIT_COOLDOWN_MS);
+    }
+  }
+
+  // HTTP-date format (e.g. "Wed, 21 Oct 2026 07:28:00 GMT")
+  const parsedDateMs = Date.parse(trimmed);
+  if (Number.isFinite(parsedDateMs)) {
+    const delta = parsedDateMs - Date.now();
+    if (delta > 0) {
+      return Math.min(Math.max(delta, 500), MAX_RATE_LIMIT_COOLDOWN_MS);
+    }
+  }
+
+  return null;
+}
+
+function getHostCooldownRemainingMs(url: URL): number {
+  const until = hostCooldownUntil.get(url.host);
+  if (!until) return 0;
+  const remaining = until - Date.now();
+  if (remaining <= 0) {
+    hostCooldownUntil.delete(url.host);
+    return 0;
+  }
+  return remaining;
+}
+
+function setHostCooldown(url: URL, durationMs: number): void {
+  const clamped = Math.min(Math.max(durationMs, 1000), MAX_RATE_LIMIT_COOLDOWN_MS);
+  const nextUntil = Date.now() + clamped;
+  const existing = hostCooldownUntil.get(url.host) ?? 0;
+  if (nextUntil > existing) {
+    hostCooldownUntil.set(url.host, nextUntil);
+  }
+}
+
+function createRateLimitError(retryAfterMs: number): AppError {
+  const retryAfterSeconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
+  return new AppError(
+    `Live weather provider (Open-Meteo) is temporarily rate-limited. Please wait about ${retryAfterSeconds} seconds and try again.`,
+    429,
+    'UPSTREAM_RATE_LIMITED',
+    undefined,
+    retryAfterSeconds
+  );
+}
+
+function pruneCache<T>(cache: Map<string, CacheEntry<T>>, maxEntries: number): void {
+  if (cache.size <= maxEntries) return;
+  const now = Date.now();
+  for (const [key, entry] of cache.entries()) {
+    if (entry.staleExpiresAt <= now) {
+      cache.delete(key);
+    }
+  }
+  // If still over capacity, evict oldest entries (Map preserves insertion order)
+  while (cache.size > maxEntries) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+}
+
+function isRetryableUpstreamStatus(status: number): boolean {
+  return status === 429 || status === 502 || status === 503 || status === 504;
+}
+
 async function fetchJsonWithTimeout<T>(url: URL, headers?: Record<string, string>): Promise<T> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  // Respect active host cooldown immediately without sending another upstream request
+  const activeCooldownMs = getHostCooldownRemainingMs(url);
+  if (activeCooldownMs > 0) {
+    throw createRateLimitError(activeCooldownMs);
+  }
 
-  try {
-    const response = await fetch(url.toString(), {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        ...headers,
-      },
-      signal: controller.signal,
-    });
+  let lastError: AppError | null = null;
 
-    if (!response.ok) {
+  for (let attempt = 0; attempt <= MAX_UPSTREAM_RETRIES; attempt++) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+
+    try {
+      const response = await fetch(url.toString(), {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          ...headers,
+        },
+        signal: controller.signal,
+      });
+
+      if (response.ok) {
+        return (await response.json()) as T;
+      }
+
+      if (response.status === 429) {
+        const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
+        const cooldownMs = retryAfterMs ?? DEFAULT_RATE_LIMIT_COOLDOWN_MS;
+
+        // If Retry-After exceeds our inline wait budget or retries are exhausted, enter cooldown & fail fast
+        if (
+          attempt >= MAX_UPSTREAM_RETRIES ||
+          (retryAfterMs !== null && retryAfterMs > MAX_INLINE_RETRY_WAIT_MS)
+        ) {
+          setHostCooldown(url, cooldownMs);
+          throw createRateLimitError(cooldownMs);
+        }
+
+        const backoffWithJitter = Math.round(
+          BASE_BACKOFF_MS * 2 ** attempt + Math.random() * 250
+        );
+        const waitMs = Math.min(
+          MAX_INLINE_RETRY_WAIT_MS,
+          retryAfterMs !== null ? Math.max(retryAfterMs, 500) : backoffWithJitter
+        );
+        await sleep(waitMs);
+        continue;
+      }
+
+      if (isRetryableUpstreamStatus(response.status) && attempt < MAX_UPSTREAM_RETRIES) {
+        const waitMs = Math.min(
+          MAX_INLINE_RETRY_WAIT_MS,
+          Math.round(BASE_BACKOFF_MS * 2 ** attempt + Math.random() * 200)
+        );
+        await sleep(waitMs);
+        continue;
+      }
+
       throw new AppError(
-        `Upstream weather service returned HTTP ${response.status}.`,
+        `Weather service is temporarily unavailable (HTTP ${response.status}). Please try again shortly.`,
         502,
         'UPSTREAM_HTTP_ERROR'
       );
-    }
+    } catch (err) {
+      if (err instanceof AppError) {
+        // Non-retryable or already-handled AppError (including 429 cooldown)
+        throw err;
+      }
+      if (err instanceof Error && err.name === 'AbortError') {
+        lastError = new AppError('Weather data request timed out. Please try again.', 504, 'UPSTREAM_TIMEOUT');
+      } else {
+        lastError = new AppError('Unable to reach live weather data provider.', 502, 'UPSTREAM_NETWORK_ERROR');
+      }
 
-    return (await response.json()) as T;
-  } catch (err) {
-    if (err instanceof AppError) throw err;
-    if (err instanceof Error && err.name === 'AbortError') {
-      throw new AppError('Weather data request timed out. Please try again.', 504, 'UPSTREAM_TIMEOUT');
+      if (attempt < MAX_UPSTREAM_RETRIES) {
+        const waitMs = Math.min(
+          MAX_INLINE_RETRY_WAIT_MS,
+          Math.round(BASE_BACKOFF_MS * 2 ** attempt + Math.random() * 200)
+        );
+        await sleep(waitMs);
+        continue;
+      }
+      throw lastError;
+    } finally {
+      clearTimeout(timeout);
     }
-    throw new AppError('Unable to reach live weather data provider.', 502, 'UPSTREAM_NETWORK_ERROR');
-  } finally {
-    clearTimeout(timeout);
   }
+
+  throw lastError ?? new AppError('Unable to reach live weather data provider.', 502, 'UPSTREAM_NETWORK_ERROR');
 }
 
 export async function searchCities(query: string, limit = 6): Promise<ResolvedLocation[]> {
@@ -150,11 +323,30 @@ export async function searchCities(query: string, limit = 6): Promise<ResolvedLo
     throw new AppError('Search query must be between 2 and 100 characters.', 400, 'INVALID_QUERY');
   }
 
+  const clampedLimit = Math.min(Math.max(Math.round(limit), 1), 10);
+  const cacheKey = `${cleaned.toLowerCase()}:${clampedLimit}`;
+  const now = Date.now();
+  const cached = geocodeCache.get(cacheKey);
+
+  if (cached && now < cached.freshExpiresAt) {
+    return cached.data;
+  }
+
+  const existingInFlight = inFlightGeocodes.get(cacheKey);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
   const url = new URL(OPEN_METEO_GEOCODE_URL);
   url.searchParams.set('name', cleaned);
-  url.searchParams.set('count', String(Math.min(Math.max(limit, 1), 10)));
+  url.searchParams.set('count', String(clampedLimit));
   url.searchParams.set('language', 'en');
   url.searchParams.set('format', 'json');
+
+  // If geocoding host is in rate-limit cooldown and stale data exists, serve it immediately
+  if (cached && now < cached.staleExpiresAt && getHostCooldownRemainingMs(url) > 0) {
+    return cached.data;
+  }
 
   interface OpenMeteoGeocodeResponse {
     results?: Array<{
@@ -168,103 +360,173 @@ export async function searchCities(query: string, limit = 6): Promise<ResolvedLo
     }>;
   }
 
-  const payload = await fetchJsonWithTimeout<OpenMeteoGeocodeResponse>(url);
-  if (!payload.results || payload.results.length === 0) {
-    return [];
-  }
+  const fetchPromise = (async (): Promise<ResolvedLocation[]> => {
+    try {
+      const payload = await fetchJsonWithTimeout<OpenMeteoGeocodeResponse>(url);
+      const results: ResolvedLocation[] = (payload.results || []).map((item) => ({
+        name: item.name,
+        admin1: item.admin1,
+        country: item.country || item.country_code || 'Unknown',
+        countryCode: item.country_code,
+        latitude: item.latitude,
+        longitude: item.longitude,
+        timezone: item.timezone,
+      }));
 
-  return payload.results.map((item) => ({
-    name: item.name,
-    admin1: item.admin1,
-    country: item.country || item.country_code || 'Unknown',
-    countryCode: item.country_code,
-    latitude: item.latitude,
-    longitude: item.longitude,
-    timezone: item.timezone,
-  }));
+      const savedAt = Date.now();
+      pruneCache(geocodeCache, MAX_GEOCODE_CACHE_ENTRIES);
+      geocodeCache.set(cacheKey, {
+        cachedAt: savedAt,
+        freshExpiresAt: savedAt + GEOCODE_FRESH_TTL_MS,
+        staleExpiresAt: savedAt + GEOCODE_STALE_TTL_MS,
+        data: results,
+      });
+
+      return results;
+    } catch (err) {
+      if (cached && Date.now() < cached.staleExpiresAt) {
+        return cached.data;
+      }
+      throw err;
+    }
+  })().finally(() => {
+    inFlightGeocodes.delete(cacheKey);
+  });
+
+  inFlightGeocodes.set(cacheKey, fetchPromise);
+  return fetchPromise;
 }
 
 export async function reverseGeocodeCoordinates(lat: number, lon: number): Promise<ResolvedLocation> {
-  // Primary: BigDataCloud client reverse geocoder (reliable, no key required)
-  try {
-    const bdcUrl = new URL(BIGDATACLOUD_REVERSE_URL);
-    bdcUrl.searchParams.set('latitude', String(lat));
-    bdcUrl.searchParams.set('longitude', String(lon));
-    bdcUrl.searchParams.set('localityLanguage', 'en');
-
-    interface BigDataCloudResponse {
-      city?: string;
-      locality?: string;
-      principalSubdivision?: string;
-      countryName?: string;
-      countryCode?: string;
-    }
-
-    const data = await fetchJsonWithTimeout<BigDataCloudResponse>(bdcUrl);
-    const cityName = data.city || data.locality || data.principalSubdivision;
-    if (cityName) {
-      return {
-        name: cityName,
-        admin1: data.principalSubdivision && data.principalSubdivision !== cityName ? data.principalSubdivision : undefined,
-        country: data.countryName || data.countryCode || 'Unknown',
-        countryCode: data.countryCode,
-        latitude: lat,
-        longitude: lon,
-      };
-    }
-  } catch {
-    // Fall through to Nominatim backup
+  const cacheKey = `${lat.toFixed(2)},${lon.toFixed(2)}`;
+  const now = Date.now();
+  const cached = reverseGeocodeCache.get(cacheKey);
+  if (cached && now < cached.freshExpiresAt) {
+    return {
+      ...cached.data,
+      latitude: lat,
+      longitude: lon,
+    };
   }
 
-  // Secondary fallback: OpenStreetMap Nominatim reverse geocoding
-  try {
-    const nomUrl = new URL(NOMINATIM_REVERSE_URL);
-    nomUrl.searchParams.set('lat', String(lat));
-    nomUrl.searchParams.set('lon', String(lon));
-    nomUrl.searchParams.set('format', 'jsonv2');
-    nomUrl.searchParams.set('accept-language', 'en');
+  const existingInFlight = inFlightReverseGeocodes.get(cacheKey);
+  if (existingInFlight) {
+    const resolved = await existingInFlight;
+    return {
+      ...resolved,
+      latitude: lat,
+      longitude: lon,
+    };
+  }
 
-    interface NominatimResponse {
-      address?: {
+  const reversePromise = (async (): Promise<ResolvedLocation> => {
+    // Primary: BigDataCloud client reverse geocoder (reliable, no key required)
+    try {
+      const bdcUrl = new URL(BIGDATACLOUD_REVERSE_URL);
+      bdcUrl.searchParams.set('latitude', String(lat));
+      bdcUrl.searchParams.set('longitude', String(lon));
+      bdcUrl.searchParams.set('localityLanguage', 'en');
+
+      interface BigDataCloudResponse {
         city?: string;
-        town?: string;
-        village?: string;
-        municipality?: string;
-        county?: string;
-        state?: string;
-        country?: string;
-        country_code?: string;
-      };
+        locality?: string;
+        principalSubdivision?: string;
+        countryName?: string;
+        countryCode?: string;
+      }
+
+      const data = await fetchJsonWithTimeout<BigDataCloudResponse>(bdcUrl);
+      const cityName = data.city || data.locality || data.principalSubdivision;
+      if (cityName) {
+        const result: ResolvedLocation = {
+          name: cityName,
+          admin1:
+            data.principalSubdivision && data.principalSubdivision !== cityName
+              ? data.principalSubdivision
+              : undefined,
+          country: data.countryName || data.countryCode || 'Unknown',
+          countryCode: data.countryCode,
+          latitude: lat,
+          longitude: lon,
+        };
+        const savedAt = Date.now();
+        pruneCache(reverseGeocodeCache, MAX_REVERSE_CACHE_ENTRIES);
+        reverseGeocodeCache.set(cacheKey, {
+          cachedAt: savedAt,
+          freshExpiresAt: savedAt + REVERSE_GEOCODE_TTL_MS,
+          staleExpiresAt: savedAt + REVERSE_GEOCODE_TTL_MS,
+          data: result,
+        });
+        return result;
+      }
+    } catch {
+      // Fall through to Nominatim backup
     }
 
-    const data = await fetchJsonWithTimeout<NominatimResponse>(nomUrl, {
-      'User-Agent': 'StratosWeatherStation/1.0 (Academic Express Weather App)',
-    });
+    // Secondary fallback: OpenStreetMap Nominatim reverse geocoding
+    try {
+      const nomUrl = new URL(NOMINATIM_REVERSE_URL);
+      nomUrl.searchParams.set('lat', String(lat));
+      nomUrl.searchParams.set('lon', String(lon));
+      nomUrl.searchParams.set('format', 'jsonv2');
+      nomUrl.searchParams.set('accept-language', 'en');
 
-    const addr = data.address;
-    const cityName =
-      addr?.city || addr?.town || addr?.village || addr?.municipality || addr?.county || addr?.state;
+      interface NominatimResponse {
+        address?: {
+          city?: string;
+          town?: string;
+          village?: string;
+          municipality?: string;
+          county?: string;
+          state?: string;
+          country?: string;
+          country_code?: string;
+        };
+      }
 
-    if (cityName) {
-      return {
-        name: cityName,
-        admin1: addr?.state && addr.state !== cityName ? addr.state : undefined,
-        country: addr?.country || 'Unknown',
-        countryCode: addr?.country_code?.toUpperCase(),
-        latitude: lat,
-        longitude: lon,
-      };
+      const data = await fetchJsonWithTimeout<NominatimResponse>(nomUrl, {
+        'User-Agent': 'StratosWeatherStation/1.0 (Academic Express Weather App)',
+      });
+
+      const addr = data.address;
+      const cityName =
+        addr?.city || addr?.town || addr?.village || addr?.municipality || addr?.county || addr?.state;
+
+      if (cityName) {
+        const result: ResolvedLocation = {
+          name: cityName,
+          admin1: addr?.state && addr.state !== cityName ? addr.state : undefined,
+          country: addr?.country || 'Unknown',
+          countryCode: addr?.country_code?.toUpperCase(),
+          latitude: lat,
+          longitude: lon,
+        };
+        const savedAt = Date.now();
+        pruneCache(reverseGeocodeCache, MAX_REVERSE_CACHE_ENTRIES);
+        reverseGeocodeCache.set(cacheKey, {
+          cachedAt: savedAt,
+          freshExpiresAt: savedAt + REVERSE_GEOCODE_TTL_MS,
+          staleExpiresAt: savedAt + REVERSE_GEOCODE_TTL_MS,
+          data: result,
+        });
+        return result;
+      }
+    } catch {
+      // Graceful coordinate-formatted fallback if both reverse geocoders are unreachable
     }
-  } catch {
-    // Graceful coordinate-formatted fallback if both reverse geocoders are unreachable
-  }
 
-  return {
-    name: `${lat.toFixed(2)}°, ${lon.toFixed(2)}°`,
-    country: 'Detected Coordinates',
-    latitude: lat,
-    longitude: lon,
-  };
+    return {
+      name: `${lat.toFixed(2)}°, ${lon.toFixed(2)}°`,
+      country: 'Detected Coordinates',
+      latitude: lat,
+      longitude: lon,
+    };
+  })().finally(() => {
+    inFlightReverseGeocodes.delete(cacheKey);
+  });
+
+  inFlightReverseGeocodes.set(cacheKey, reversePromise);
+  return reversePromise;
 }
 
 function buildLiveAlerts(current: NormalizedWeatherBundle['current']): WeatherAlert[] {
@@ -336,28 +598,74 @@ function buildLiveAlerts(current: NormalizedWeatherBundle['current']): WeatherAl
   return alerts;
 }
 
+function applyKnownLocationOverlay(
+  bundle: NormalizedWeatherBundle,
+  knownLocation: Partial<ResolvedLocation> | undefined,
+  cacheInfo: WeatherCacheInfo
+): NormalizedWeatherBundle {
+  return {
+    ...bundle,
+    location: {
+      ...bundle.location,
+      ...(knownLocation?.name ? { name: knownLocation.name } : {}),
+      ...(knownLocation?.country ? { country: knownLocation.country } : {}),
+      ...(knownLocation?.admin1 ? { admin1: knownLocation.admin1 } : {}),
+    },
+    cacheInfo,
+  };
+}
+
 export async function fetchOpenMeteoBundle(
   lat: number,
   lon: number,
   knownLocation?: Partial<ResolvedLocation>,
   forceFresh = false
 ): Promise<NormalizedWeatherBundle> {
-  // Round cache key to 2 decimals (~1.1 km) to protect privacy while preventing burst calls
+  // Round cache key to 2 decimals (~1.1 km) to protect privacy and maximize cache hit rate
   const cacheKey = `${lat.toFixed(2)},${lon.toFixed(2)}`;
+  const now = Date.now();
   const cached = forecastCache.get(cacheKey);
-  if (!forceFresh && cached && cached.expiresAt > Date.now()) {
-    return {
-      ...cached.data,
-      location: {
-        ...cached.data.location,
-        ...(knownLocation?.name ? { name: knownLocation.name } : {}),
-        ...(knownLocation?.country ? { country: knownLocation.country } : {}),
-        ...(knownLocation?.admin1 ? { admin1: knownLocation.admin1 } : {}),
-      },
-    };
+  const hasUsableStaleCache = Boolean(cached && now < cached.staleExpiresAt);
+
+  // 1. Return fresh cached data immediately when not forcing refresh
+  if (!forceFresh && cached && now < cached.freshExpiresAt) {
+    return applyKnownLocationOverlay(cached.data, knownLocation, {
+      cached: true,
+      stale: false,
+    });
+  }
+
+  // 2. Protect upstream against rapid repeated manual refreshes within 60 seconds
+  if (forceFresh && cached && now - cached.cachedAt < MIN_FORCE_REFRESH_INTERVAL_MS) {
+    return applyKnownLocationOverlay(cached.data, knownLocation, {
+      cached: true,
+      stale: false,
+    });
   }
 
   const url = new URL(OPEN_METEO_FORECAST_URL);
+
+  // 3. If Open-Meteo is currently rate-limited and we have cached data, return stale cache right away
+  if (hasUsableStaleCache && cached && getHostCooldownRemainingMs(url) > 0) {
+    return applyKnownLocationOverlay(cached.data, knownLocation, {
+      cached: true,
+      stale: true,
+      notice:
+        'Open-Meteo is temporarily rate-limited. Showing recent cached weather while the limit resets.',
+    });
+  }
+
+  // 4. Deduplicate concurrent requests for the same location so all callers share one upstream request
+  const existingInFlight = inFlightForecasts.get(cacheKey);
+  if (existingInFlight) {
+    const sharedBundle = await existingInFlight;
+    return applyKnownLocationOverlay(
+      sharedBundle,
+      knownLocation,
+      sharedBundle.cacheInfo ?? { cached: false, stale: false }
+    );
+  }
+
   url.searchParams.set('latitude', String(lat));
   url.searchParams.set('longitude', String(lon));
   url.searchParams.set('timezone', 'auto');
@@ -447,124 +755,147 @@ export async function fetchOpenMeteoBundle(
     };
   }
 
-  const [raw, resolvedGeo] = await Promise.all([
-    fetchJsonWithTimeout<RawOpenMeteoResponse>(url),
-    knownLocation?.name
-      ? Promise.resolve({
-          name: knownLocation.name,
-          admin1: knownLocation.admin1,
-          country: knownLocation.country || 'Unknown',
-          countryCode: knownLocation.countryCode,
-          latitude: lat,
-          longitude: lon,
-        })
-      : reverseGeocodeCoordinates(lat, lon),
-  ]);
+  const fetchPromise = (async (): Promise<NormalizedWeatherBundle> => {
+    try {
+      const [raw, resolvedGeo] = await Promise.all([
+        fetchJsonWithTimeout<RawOpenMeteoResponse>(url),
+        knownLocation?.name
+          ? Promise.resolve({
+              name: knownLocation.name,
+              admin1: knownLocation.admin1,
+              country: knownLocation.country || 'Unknown',
+              countryCode: knownLocation.countryCode,
+              latitude: lat,
+              longitude: lon,
+            })
+          : reverseGeocodeCoordinates(lat, lon),
+      ]);
 
-  if (!raw.current) {
-    throw new AppError('Open-Meteo returned an incomplete weather response.', 502, 'INCOMPLETE_DATA');
-  }
+      if (!raw.current) {
+        throw new AppError('Open-Meteo returned an incomplete weather response.', 502, 'INCOMPLETE_DATA');
+      }
 
-  const currentTimeStr = String(raw.current.time || '');
-  const currentHourPrefix = currentTimeStr.slice(0, 13); // "YYYY-MM-DDTHH"
+      const currentTimeStr = String(raw.current.time || '');
+      const currentHourPrefix = currentTimeStr.slice(0, 13); // "YYYY-MM-DDTHH"
 
-  const hourlyTimes = raw.hourly?.time || [];
-  let startIndex = hourlyTimes.findIndex((t) => t.startsWith(currentHourPrefix));
-  if (startIndex < 0) startIndex = 0;
+      const hourlyTimes = raw.hourly?.time || [];
+      let startIndex = hourlyTimes.findIndex((t) => t.startsWith(currentHourPrefix));
+      if (startIndex < 0) startIndex = 0;
 
-  // Build next 24 hours starting from the current local hour
-  const hourly: HourlyPoint[] = [];
-  for (let i = startIndex; i < Math.min(startIndex + 24, hourlyTimes.length); i++) {
-    hourly.push({
-      time: hourlyTimes[i],
-      temperature: raw.hourly?.temperature_2m?.[i] ?? null,
-      apparentTemperature: raw.hourly?.apparent_temperature?.[i] ?? null,
-      humidity: raw.hourly?.relative_humidity_2m?.[i] ?? null,
-      precipitationProbability: raw.hourly?.precipitation_probability?.[i] ?? null,
-      precipitation: raw.hourly?.precipitation?.[i] ?? null,
-      weatherCode: raw.hourly?.weather_code?.[i] ?? 0,
-      visibility: raw.hourly?.visibility?.[i] ?? null,
-      windSpeed: raw.hourly?.wind_speed_10m?.[i] ?? null,
-      windGusts: raw.hourly?.wind_gusts_10m?.[i] ?? null,
-      uvIndex: raw.hourly?.uv_index?.[i] ?? null,
-      isDay: raw.hourly?.is_day?.[i] ?? 1,
-    });
-  }
+      // Build next 24 hours starting from the current local hour
+      const hourly: HourlyPoint[] = [];
+      for (let i = startIndex; i < Math.min(startIndex + 24, hourlyTimes.length); i++) {
+        hourly.push({
+          time: hourlyTimes[i],
+          temperature: raw.hourly?.temperature_2m?.[i] ?? null,
+          apparentTemperature: raw.hourly?.apparent_temperature?.[i] ?? null,
+          humidity: raw.hourly?.relative_humidity_2m?.[i] ?? null,
+          precipitationProbability: raw.hourly?.precipitation_probability?.[i] ?? null,
+          precipitation: raw.hourly?.precipitation?.[i] ?? null,
+          weatherCode: raw.hourly?.weather_code?.[i] ?? 0,
+          visibility: raw.hourly?.visibility?.[i] ?? null,
+          windSpeed: raw.hourly?.wind_speed_10m?.[i] ?? null,
+          windGusts: raw.hourly?.wind_gusts_10m?.[i] ?? null,
+          uvIndex: raw.hourly?.uv_index?.[i] ?? null,
+          isDay: raw.hourly?.is_day?.[i] ?? 1,
+        });
+      }
 
-  const dailyTimes = raw.daily?.time || [];
-  const daily: DailyPoint[] = dailyTimes.map((date, idx) => ({
-    date,
-    weatherCode: raw.daily?.weather_code?.[idx] ?? 0,
-    tempMax: raw.daily?.temperature_2m_max?.[idx] ?? null,
-    tempMin: raw.daily?.temperature_2m_min?.[idx] ?? null,
-    sunrise: raw.daily?.sunrise?.[idx] ?? null,
-    sunset: raw.daily?.sunset?.[idx] ?? null,
-    uvIndexMax: raw.daily?.uv_index_max?.[idx] ?? null,
-    precipitationSum: raw.daily?.precipitation_sum?.[idx] ?? null,
-    precipitationProbabilityMax: raw.daily?.precipitation_probability_max?.[idx] ?? null,
-    windSpeedMax: raw.daily?.wind_speed_10m_max?.[idx] ?? null,
-  }));
+      const dailyTimes = raw.daily?.time || [];
+      const daily: DailyPoint[] = dailyTimes.map((date, idx) => ({
+        date,
+        weatherCode: raw.daily?.weather_code?.[idx] ?? 0,
+        tempMax: raw.daily?.temperature_2m_max?.[idx] ?? null,
+        tempMin: raw.daily?.temperature_2m_min?.[idx] ?? null,
+        sunrise: raw.daily?.sunrise?.[idx] ?? null,
+        sunset: raw.daily?.sunset?.[idx] ?? null,
+        uvIndexMax: raw.daily?.uv_index_max?.[idx] ?? null,
+        precipitationSum: raw.daily?.precipitation_sum?.[idx] ?? null,
+        precipitationProbabilityMax: raw.daily?.precipitation_probability_max?.[idx] ?? null,
+        windSpeedMax: raw.daily?.wind_speed_10m_max?.[idx] ?? null,
+      }));
 
-  const currentHourSample = hourly[0];
-  const todayDaily = daily[0];
+      const currentHourSample = hourly[0];
+      const todayDaily = daily[0];
 
-  const currentData: NormalizedWeatherBundle['current'] = {
-    time: currentTimeStr,
-    temperature: typeof raw.current.temperature_2m === 'number' ? raw.current.temperature_2m : null,
-    apparentTemperature:
-      typeof raw.current.apparent_temperature === 'number' ? raw.current.apparent_temperature : null,
-    humidity:
-      typeof raw.current.relative_humidity_2m === 'number' ? raw.current.relative_humidity_2m : null,
-    isDay: typeof raw.current.is_day === 'number' ? raw.current.is_day : 1,
-    precipitation: typeof raw.current.precipitation === 'number' ? raw.current.precipitation : null,
-    rain: typeof raw.current.rain === 'number' ? raw.current.rain : null,
-    showers: typeof raw.current.showers === 'number' ? raw.current.showers : null,
-    snowfall: typeof raw.current.snowfall === 'number' ? raw.current.snowfall : null,
-    weatherCode: typeof raw.current.weather_code === 'number' ? raw.current.weather_code : 0,
-    cloudCover: typeof raw.current.cloud_cover === 'number' ? raw.current.cloud_cover : null,
-    surfacePressure:
-      typeof raw.current.surface_pressure === 'number' ? raw.current.surface_pressure : null,
-    windSpeed: typeof raw.current.wind_speed_10m === 'number' ? raw.current.wind_speed_10m : null,
-    windDirection:
-      typeof raw.current.wind_direction_10m === 'number' ? raw.current.wind_direction_10m : null,
-    windGusts: typeof raw.current.wind_gusts_10m === 'number' ? raw.current.wind_gusts_10m : null,
-    visibility: currentHourSample?.visibility ?? null,
-    uvIndex: currentHourSample?.uvIndex ?? null,
-    precipitationProbability:
-      currentHourSample?.precipitationProbability ?? todayDaily?.precipitationProbabilityMax ?? null,
-    todayHigh: todayDaily?.tempMax ?? null,
-    todayLow: todayDaily?.tempMin ?? null,
-    sunrise: todayDaily?.sunrise ?? null,
-    sunset: todayDaily?.sunset ?? null,
-  };
+      const currentData: NormalizedWeatherBundle['current'] = {
+        time: currentTimeStr,
+        temperature: typeof raw.current.temperature_2m === 'number' ? raw.current.temperature_2m : null,
+        apparentTemperature:
+          typeof raw.current.apparent_temperature === 'number' ? raw.current.apparent_temperature : null,
+        humidity:
+          typeof raw.current.relative_humidity_2m === 'number' ? raw.current.relative_humidity_2m : null,
+        isDay: typeof raw.current.is_day === 'number' ? raw.current.is_day : 1,
+        precipitation: typeof raw.current.precipitation === 'number' ? raw.current.precipitation : null,
+        rain: typeof raw.current.rain === 'number' ? raw.current.rain : null,
+        showers: typeof raw.current.showers === 'number' ? raw.current.showers : null,
+        snowfall: typeof raw.current.snowfall === 'number' ? raw.current.snowfall : null,
+        weatherCode: typeof raw.current.weather_code === 'number' ? raw.current.weather_code : 0,
+        cloudCover: typeof raw.current.cloud_cover === 'number' ? raw.current.cloud_cover : null,
+        surfacePressure:
+          typeof raw.current.surface_pressure === 'number' ? raw.current.surface_pressure : null,
+        windSpeed: typeof raw.current.wind_speed_10m === 'number' ? raw.current.wind_speed_10m : null,
+        windDirection:
+          typeof raw.current.wind_direction_10m === 'number' ? raw.current.wind_direction_10m : null,
+        windGusts: typeof raw.current.wind_gusts_10m === 'number' ? raw.current.wind_gusts_10m : null,
+        visibility: currentHourSample?.visibility ?? null,
+        uvIndex: currentHourSample?.uvIndex ?? null,
+        precipitationProbability:
+          currentHourSample?.precipitationProbability ?? todayDaily?.precipitationProbabilityMax ?? null,
+        todayHigh: todayDaily?.tempMax ?? null,
+        todayLow: todayDaily?.tempMin ?? null,
+        sunrise: todayDaily?.sunrise ?? null,
+        sunset: todayDaily?.sunset ?? null,
+      };
 
-  const bundle: NormalizedWeatherBundle = {
-    location: {
-      ...resolvedGeo,
-      timezone: raw.timezone,
-    },
-    timezone: raw.timezone || 'UTC',
-    timezoneAbbreviation: raw.timezone_abbreviation || 'UTC',
-    utcOffsetSeconds: typeof raw.utc_offset_seconds === 'number' ? raw.utc_offset_seconds : 0,
-    fetchedAt: new Date().toISOString(),
-    current: currentData,
-    hourly,
-    daily,
-    alerts: buildLiveAlerts(currentData),
-  };
+      const bundle: NormalizedWeatherBundle = {
+        location: {
+          ...resolvedGeo,
+          timezone: raw.timezone,
+        },
+        timezone: raw.timezone || 'UTC',
+        timezoneAbbreviation: raw.timezone_abbreviation || 'UTC',
+        utcOffsetSeconds: typeof raw.utc_offset_seconds === 'number' ? raw.utc_offset_seconds : 0,
+        fetchedAt: new Date().toISOString(),
+        current: currentData,
+        hourly,
+        daily,
+        alerts: buildLiveAlerts(currentData),
+        cacheInfo: {
+          cached: false,
+          stale: false,
+        },
+      };
 
-  // Prune cache if it grows beyond 64 entries
-  if (forecastCache.size > 64) {
-    const now = Date.now();
-    for (const [key, value] of forecastCache.entries()) {
-      if (value.expiresAt <= now) forecastCache.delete(key);
+      const savedAt = Date.now();
+      pruneCache(forecastCache, MAX_FORECAST_CACHE_ENTRIES);
+      forecastCache.set(cacheKey, {
+        cachedAt: savedAt,
+        freshExpiresAt: savedAt + FORECAST_FRESH_TTL_MS,
+        staleExpiresAt: savedAt + FORECAST_STALE_TTL_MS,
+        data: bundle,
+      });
+
+      return bundle;
+    } catch (err) {
+      // 5. Fallback to cached weather data when Open-Meteo is temporarily rate-limited or unreachable
+      const fallbackCached = forecastCache.get(cacheKey);
+      if (fallbackCached && Date.now() < fallbackCached.staleExpiresAt) {
+        const isRateLimit = err instanceof AppError && err.statusCode === 429;
+        return applyKnownLocationOverlay(fallbackCached.data, knownLocation, {
+          cached: true,
+          stale: true,
+          notice: isRateLimit
+            ? 'Open-Meteo is temporarily rate-limited. Showing recent cached weather while the limit resets.'
+            : 'Live weather provider is temporarily unreachable. Showing recent cached weather.',
+        });
+      }
+      throw err;
     }
-  }
-
-  forecastCache.set(cacheKey, {
-    expiresAt: Date.now() + CACHE_TTL_MS,
-    data: bundle,
+  })().finally(() => {
+    inFlightForecasts.delete(cacheKey);
   });
 
-  return bundle;
+  inFlightForecasts.set(cacheKey, fetchPromise);
+  return fetchPromise;
 }

@@ -57,6 +57,13 @@ export async function getCurrentWeather(req: Request, res: Response, next: NextF
     const target = await resolveTargetLocation(query);
     const bundle = await fetchOpenMeteoBundle(target.lat, target.lon, target.knownLocation, forceFresh);
 
+    const cacheStatus = bundle.cacheInfo?.stale
+      ? 'STALE'
+      : bundle.cacheInfo?.cached
+        ? 'HIT'
+        : 'MISS';
+    res.setHeader('X-Weather-Cache', cacheStatus);
+
     res.status(200).json({
       ok: true,
       data: {
@@ -67,6 +74,7 @@ export async function getCurrentWeather(req: Request, res: Response, next: NextF
         fetchedAt: bundle.fetchedAt,
         current: bundle.current,
         alerts: bundle.alerts,
+        ...(bundle.cacheInfo ? { cacheInfo: bundle.cacheInfo } : {}),
       },
     });
   } catch (err) {
@@ -80,6 +88,13 @@ export async function getForecast(req: Request, res: Response, next: NextFunctio
     const forceFresh = query.refresh === '1' || query.refresh === 'true';
     const target = await resolveTargetLocation(query);
     const bundle = await fetchOpenMeteoBundle(target.lat, target.lon, target.knownLocation, forceFresh);
+
+    const cacheStatus = bundle.cacheInfo?.stale
+      ? 'STALE'
+      : bundle.cacheInfo?.cached
+        ? 'HIT'
+        : 'MISS';
+    res.setHeader('X-Weather-Cache', cacheStatus);
 
     res.status(200).json({
       ok: true,

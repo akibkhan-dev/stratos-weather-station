@@ -67,6 +67,12 @@ export interface WeatherAlert {
   metric: string;
 }
 
+export interface WeatherCacheInfo {
+  cached: boolean;
+  stale: boolean;
+  notice?: string;
+}
+
 export interface WeatherBundle {
   location: ResolvedLocation;
   timezone: string;
@@ -100,6 +106,7 @@ export interface WeatherBundle {
   hourly: HourlyPoint[];
   daily: DailyPoint[];
   alerts: WeatherAlert[];
+  cacheInfo?: WeatherCacheInfo;
 }
 
 export interface ThemeOverrides {
