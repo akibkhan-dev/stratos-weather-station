@@ -1,11 +1,12 @@
 import type { NextFunction, Request, Response } from 'express';
 import { AppError } from '../middleware/errorHandler.ts';
+import { validateCoordinates } from '../services/openMeteoService.ts';
 import {
-  fetchOpenMeteoBundle,
-  reverseGeocodeCoordinates,
-  searchCities,
-  validateCoordinates,
-} from '../services/openMeteoService.ts';
+  getCurrentWeatherData,
+  getForecastWeatherBundle,
+  reverseGeocodeWeatherLocation,
+  searchWeatherCities,
+} from '../services/weatherProviderService.ts';
 
 async function resolveTargetLocation(query: Record<string, unknown>) {
   if (query.lat !== undefined && query.lon !== undefined) {
@@ -31,7 +32,7 @@ async function resolveTargetLocation(query: Record<string, unknown>) {
   }
 
   if (typeof query.city === 'string' && query.city.trim().length > 0) {
-    const matches = await searchCities(query.city, 1);
+    const matches = await searchWeatherCities(query.city, 1);
     if (matches.length === 0) {
       throw new AppError(`No matching location found for "${query.city.trim()}".`, 404, 'CITY_NOT_FOUND');
     }
@@ -55,26 +56,28 @@ export async function getCurrentWeather(req: Request, res: Response, next: NextF
     const query = req.query as Record<string, unknown>;
     const forceFresh = query.refresh === '1' || query.refresh === 'true';
     const target = await resolveTargetLocation(query);
-    const bundle = await fetchOpenMeteoBundle(target.lat, target.lon, target.knownLocation, forceFresh);
+    const data = await getCurrentWeatherData(target.lat, target.lon, target.knownLocation, forceFresh);
 
-    const cacheStatus = bundle.cacheInfo?.stale
+    const cacheStatus = data.cacheInfo?.stale
       ? 'STALE'
-      : bundle.cacheInfo?.cached
+      : data.cacheInfo?.cached
         ? 'HIT'
         : 'MISS';
     res.setHeader('X-Weather-Cache', cacheStatus);
+    res.setHeader('X-Weather-Provider', data.provider.headerValue);
 
     res.status(200).json({
       ok: true,
       data: {
-        location: bundle.location,
-        timezone: bundle.timezone,
-        timezoneAbbreviation: bundle.timezoneAbbreviation,
-        utcOffsetSeconds: bundle.utcOffsetSeconds,
-        fetchedAt: bundle.fetchedAt,
-        current: bundle.current,
-        alerts: bundle.alerts,
-        ...(bundle.cacheInfo ? { cacheInfo: bundle.cacheInfo } : {}),
+        location: data.location,
+        timezone: data.timezone,
+        timezoneAbbreviation: data.timezoneAbbreviation,
+        utcOffsetSeconds: data.utcOffsetSeconds,
+        fetchedAt: data.fetchedAt,
+        current: data.current,
+        alerts: data.alerts,
+        provider: data.provider,
+        ...(data.cacheInfo ? { cacheInfo: data.cacheInfo } : {}),
       },
     });
   } catch (err) {
@@ -87,7 +90,12 @@ export async function getForecast(req: Request, res: Response, next: NextFunctio
     const query = req.query as Record<string, unknown>;
     const forceFresh = query.refresh === '1' || query.refresh === 'true';
     const target = await resolveTargetLocation(query);
-    const bundle = await fetchOpenMeteoBundle(target.lat, target.lon, target.knownLocation, forceFresh);
+    const bundle = await getForecastWeatherBundle(
+      target.lat,
+      target.lon,
+      target.knownLocation,
+      forceFresh
+    );
 
     const cacheStatus = bundle.cacheInfo?.stale
       ? 'STALE'
@@ -95,6 +103,7 @@ export async function getForecast(req: Request, res: Response, next: NextFunctio
         ? 'HIT'
         : 'MISS';
     res.setHeader('X-Weather-Cache', cacheStatus);
+    res.setHeader('X-Weather-Provider', bundle.provider.headerValue);
 
     res.status(200).json({
       ok: true,
@@ -109,7 +118,7 @@ export async function getGeocode(req: Request, res: Response, next: NextFunction
   try {
     const q = typeof req.query.q === 'string' ? req.query.q : '';
     const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 6;
-    const results = await searchCities(q, Number.isFinite(limit) ? limit : 6);
+    const results = await searchWeatherCities(q, Number.isFinite(limit) ? limit : 6);
 
     res.status(200).json({
       ok: true,
@@ -124,7 +133,7 @@ export async function getGeocode(req: Request, res: Response, next: NextFunction
 export async function getReverseGeocode(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { lat, lon } = validateCoordinates(req.query.lat, req.query.lon);
-    const location = await reverseGeocodeCoordinates(lat, lon);
+    const location = await reverseGeocodeWeatherLocation(lat, lon);
 
     res.status(200).json({
       ok: true,

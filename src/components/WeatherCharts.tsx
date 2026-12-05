@@ -305,7 +305,7 @@ export function WeatherCharts({
             Weather Telemetry Charts
           </h2>
           <p className="text-xs opacity-85">
-            Live 24-hour Open-Meteo curves rendered with Chart.js
+            Live 24-hour {weather.provider?.forecast && weather.provider.forecast !== 'Unavailable' ? weather.provider.forecast : 'forecast'} curves rendered with Chart.js
           </p>
         </div>
 

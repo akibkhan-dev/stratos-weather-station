@@ -166,7 +166,7 @@ export default function App() {
         setPermissionStatus('granted');
         setLocationNotice(null);
         if (isFirstVisit) {
-          setLoadingStatus(`Fetching live Open-Meteo weather for ${gpsLoc.name}…`);
+          setLoadingStatus(`Fetching live weather for ${gpsLoc.name}…`);
         }
         await loadWeatherForLocation(gpsLoc, 'gps', { forceFresh: !isFirstVisit });
       } catch (err) {
@@ -425,7 +425,14 @@ export default function App() {
 
         {/* Quiet Footer */}
         <footer className="hero-sky-text border-t border-white/20 pt-6 pb-2 text-center text-xs opacity-80 sm:flex sm:items-center sm:justify-between sm:text-left">
-          <p>Stratos Weather · Live meteorological data powered by Open-Meteo</p>
+          <p>
+            Stratos Weather · Live meteorological data powered by{' '}
+            {weather?.provider?.current === 'OpenWeatherMap'
+              ? weather.provider.forecast === 'Open-Meteo'
+                ? 'OpenWeatherMap & Open-Meteo'
+                : 'OpenWeatherMap'
+              : 'Open-Meteo'}
+          </p>
           <p className="mt-1 sm:mt-0">
             GPS coordinates processed in-flight · Never stored permanently
           </p>

@@ -73,6 +73,15 @@ export interface WeatherCacheInfo {
   notice?: string;
 }
 
+export interface WeatherProviderInfo {
+  primary: 'OpenWeatherMap' | 'Open-Meteo';
+  current: 'OpenWeatherMap' | 'Open-Meteo';
+  forecast: 'OpenWeatherMap' | 'Open-Meteo' | 'Unavailable';
+  forecastProduct: 'open-meteo-7d' | 'onecall-3.0' | 'forecast-2.5' | 'none';
+  fallbackUsed: boolean;
+  headerValue: string;
+}
+
 export interface WeatherBundle {
   location: ResolvedLocation;
   timezone: string;
@@ -107,6 +116,7 @@ export interface WeatherBundle {
   daily: DailyPoint[];
   alerts: WeatherAlert[];
   cacheInfo?: WeatherCacheInfo;
+  provider?: WeatherProviderInfo;
 }
 
 export interface ThemeOverrides {
@@ -162,8 +172,11 @@ export interface SystemHealthPayload {
     directory: string;
   };
   upstream: {
+    primaryProvider?: string;
     forecastProvider: string;
     geocodingProvider: string;
+    openWeatherConfigured?: boolean;
+    openWeatherProducts?: Record<string, string>;
   };
 }
 

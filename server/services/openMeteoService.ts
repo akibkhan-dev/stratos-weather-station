@@ -529,7 +529,7 @@ export async function reverseGeocodeCoordinates(lat: number, lon: number): Promi
   return reversePromise;
 }
 
-function buildLiveAlerts(current: NormalizedWeatherBundle['current']): WeatherAlert[] {
+export function buildLiveAlerts(current: NormalizedWeatherBundle['current']): WeatherAlert[] {
   const alerts: WeatherAlert[] = [];
 
   if ([95, 96, 99].includes(current.weatherCode)) {
@@ -539,7 +539,7 @@ function buildLiveAlerts(current: NormalizedWeatherBundle['current']): WeatherAl
       title: 'Thunderstorm Activity',
       description:
         current.weatherCode === 99
-          ? 'Severe thunderstorm with heavy hail reported by Open-Meteo atmospheric analysis. Seek indoor shelter.'
+          ? 'Severe thunderstorm with heavy hail detected in atmospheric analysis. Seek indoor shelter.'
           : 'Active thunderstorm conditions detected in this area. Avoid open terrain and tall isolated structures.',
       metric: `WMO ${current.weatherCode}`,
     });

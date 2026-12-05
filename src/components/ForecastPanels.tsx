@@ -51,14 +51,20 @@ export function ForecastPanels({ weather, unit }: ForecastPanelsProps) {
   const weekMax = validMaxs.length ? Math.max(...validMaxs) : 30;
   const weekSpan = Math.max(weekMax - weekMin, 1);
 
+  const isThreeHourOwm = weather.provider?.forecastProduct === 'forecast-2.5';
+  const dailyTitle =
+    weather.daily.length > 0 && weather.daily.length !== 7
+      ? `${weather.daily.length}-Day Forecast`
+      : '7-Day Forecast';
+
   return (
-    <section aria-label="Hourly and 7-Day Weather Forecast" className="space-y-5">
+    <section aria-label="Hourly and Multi-Day Weather Forecast" className="space-y-5">
       {/* 24-Hour Horizontal Scrolling Forecast */}
       <div className="weather-card rounded-3xl p-5 sm:p-6">
         <div className="mb-4 flex items-center justify-between gap-4">
           <div>
             <h2 className="text-base font-semibold tracking-tight sm:text-lg" style={{ color: 'var(--text-primary)' }}>
-              Hourly Forecast
+              {isThreeHourOwm ? '24-Hour (3-Hour Interval) Forecast' : 'Hourly Forecast'}
             </h2>
             <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
               Next 24 hours in {weather.location.name} local time
@@ -151,25 +157,27 @@ export function ForecastPanels({ weather, unit }: ForecastPanelsProps) {
         )}
       </div>
 
-      {/* 7-Day Weekly Outlook */}
+      {/* Multi-Day Weekly Outlook */}
       <div className="weather-card rounded-3xl p-5 sm:p-6">
         <div className="mb-4 flex flex-wrap items-baseline justify-between gap-3">
           <div>
             <h2 className="text-base font-semibold tracking-tight sm:text-lg" style={{ color: 'var(--text-primary)' }}>
-              7-Day Forecast
+              {dailyTitle}
             </h2>
             <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
               Daily high/low temperature spectrum and rain probability
             </p>
           </div>
-          <span className="font-mono-tabular text-xs" style={{ color: 'var(--text-muted)' }}>
-            Week envelope: {formatTemp(weekMin, unit, false)} to {formatTemp(weekMax, unit, false)}
-          </span>
+          {weather.daily.length > 0 && (
+            <span className="font-mono-tabular text-xs" style={{ color: 'var(--text-muted)' }}>
+              Outlook envelope: {formatTemp(weekMin, unit, false)} to {formatTemp(weekMax, unit, false)}
+            </span>
+          )}
         </div>
 
         {weather.daily.length === 0 ? (
           <p className="py-8 text-center text-sm" style={{ color: 'var(--text-muted)' }}>
-            Weekly forecast data is temporarily unavailable.
+            Daily forecast data is temporarily unavailable.
           </p>
         ) : (
           <div className="divide-y" style={{ borderColor: 'var(--border-card-inner)' }}>

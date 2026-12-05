@@ -1,5 +1,6 @@
 import type { Request, Response } from 'express';
 import { getStorageMeta } from '../services/reportStorage.ts';
+import { getUpstreamDiagnostics } from '../services/weatherProviderService.ts';
 
 const bootTimestamp = new Date().toISOString();
 
@@ -18,10 +19,7 @@ export function getHealth(_req: Request, res: Response): void {
       heapUsedMb: Number((mem.heapUsed / 1024 / 1024).toFixed(1)),
     },
     storage: getStorageMeta(),
-    upstream: {
-      forecastProvider: 'Open-Meteo Forecast API',
-      geocodingProvider: 'Open-Meteo Geocoding API',
-    },
+    upstream: getUpstreamDiagnostics(),
   });
 }
 
@@ -30,11 +28,11 @@ export function getAbout(_req: Request, res: Response): void {
     ok: true,
     project: {
       name: 'Stratos Weather',
-      version: '3.0.0',
+      version: '3.1.0',
       summary:
-        'An immersive real-time weather station built on Node.js and Express.js that adapts its atmosphere to live browser GPS coordinates, local sunrise/sunset time periods, and real Open-Meteo WMO weather codes.',
+        'An immersive real-time weather station built on Node.js and Express.js that adapts its atmosphere to live browser GPS coordinates, local sunrise/sunset time periods, and live OpenWeatherMap + Open-Meteo weather telemetry.',
       architecture: {
-        backend: 'Node.js + Express.js with Modular Routers, Controllers & Persistent Storage',
+        backend: 'Node.js + Express.js with Modular Routers, Controllers, Caching & Persistent Storage',
         middleware: [
           'Request Timer Middleware (X-Response-Time)',
           'Privacy-Safe Request Logger Middleware',
@@ -55,22 +53,22 @@ export function getAbout(_req: Request, res: Response): void {
           '/js/reports.js',
         ],
         dataSources: [
-          'Open-Meteo Forecast API (live weather, hourly & 7-day forecasts)',
-          'Open-Meteo Geocoding API (global city search)',
+          'OpenWeatherMap Current Weather API 2.5 & Geocoding API 1.0 (server-side WEATHER_API_KEY)',
+          'Open-Meteo Forecast & Geocoding APIs (hourly/7-day enrichment and automatic fallback)',
           'Reverse Geocoding Service (coordinates to readable city/country)',
         ],
         privacyCommitment:
-          'Browser GPS coordinates are processed strictly in-flight to retrieve local weather and are never persisted permanently or written into server request logs.',
+          'Browser GPS coordinates are processed strictly in-flight to retrieve local weather and are never persisted permanently or written into server request logs. API keys stay strictly on the server.',
       },
       endpoints: [
         { method: 'GET', path: '/', description: 'Serves the Stratos Weather web application' },
-        { method: 'GET', path: '/api/weather', description: 'Live current conditions by lat/lon or city' },
-        { method: 'GET', path: '/api/forecast', description: 'Live 24-hour and 7-day forecast by lat/lon or city' },
-        { method: 'GET', path: '/api/geocode', description: 'Global city search via Open-Meteo Geocoding' },
+        { method: 'GET', path: '/api/weather', description: 'Live current conditions via OpenWeatherMap (Open-Meteo fallback) by lat/lon or city' },
+        { method: 'GET', path: '/api/forecast', description: 'Live current + hourly and multi-day forecast by lat/lon or city' },
+        { method: 'GET', path: '/api/geocode', description: 'Global city search via OpenWeatherMap / Open-Meteo Geocoding' },
         { method: 'GET', path: '/api/reverse-geocode', description: 'Resolves lat/lon coordinates into city and country' },
         { method: 'GET', path: '/api/reports', description: 'Retrieves persistently saved station observation reports' },
         { method: 'POST', path: '/api/reports', description: 'Validates and persistently records a weather station report' },
-        { method: 'GET', path: '/api/health', description: 'Runtime health, uptime, and storage diagnostics' },
+        { method: 'GET', path: '/api/health', description: 'Runtime health, uptime, storage, and weather provider diagnostics' },
         { method: 'GET', path: '/api/about', description: 'Project architecture and API documentation' },
         { method: 'GET', path: '/api/test', description: 'Express middleware & routing verification endpoint' },
       ],
