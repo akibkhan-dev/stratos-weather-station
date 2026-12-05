@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: stratos-weather
+    runtime: node
+    plan: free
+    region: oregon
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: 22.18.0
+      # Uncomment below when using a Render Paid/Starter plan with a Persistent Disk attached:
+      # - key: REPORTS_DATA_DIR
+      #   value: /var/data/stratos
+    # disk:
+    #   name: stratos-reports-data
+    #   mountPath: /var/data/stratos
+    #   sizeGB: 1

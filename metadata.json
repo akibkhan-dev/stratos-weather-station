@@ -1,0 +1,10 @@
+{
+  "name": "Stratos Weather Station",
+  "description": "Dynamic real-time weather station adapting to live GPS location, local sunrise/sunset time periods, and live Open-Meteo weather conditions.",
+  "requestFramePermissions": [
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
