@@ -17,6 +17,53 @@ const PORT = Number(process.env.PORT) || 3000;
 const HOST = '0.0.0.0';
 const isProd = process.env.NODE_ENV === 'production';
 
+/**
+ * Resolves the production frontend build directory (`dist/index.html`).
+ * If Render or another host skipped `npm run build` during the build phase,
+ * executes a real Vite production build once before serving traffic.
+ */
+async function ensureProductionFrontendBuild(): Promise<{
+  distDir: string;
+  indexHtmlPath: string;
+  ready: boolean;
+}> {
+  const candidates = [
+    path.resolve(__dirname, 'dist'),
+    path.resolve(process.cwd(), 'dist'),
+  ];
+
+  for (const dir of candidates) {
+    const indexPath = path.join(dir, 'index.html');
+    if (fs.existsSync(indexPath)) {
+      return { distDir: dir, indexHtmlPath: indexPath, ready: true };
+    }
+  }
+
+  const targetDistDir = path.resolve(__dirname, 'dist');
+  const targetIndexPath = path.join(targetDistDir, 'index.html');
+
+  console.warn(
+    `[Frontend] Production bundle not found at ${targetIndexPath}. Building Vite production bundle now...`
+  );
+
+  try {
+    const { build } = await import('vite');
+    await build({
+      root: __dirname,
+      logLevel: 'info',
+    });
+
+    if (fs.existsSync(targetIndexPath)) {
+      console.log(`[Frontend] Built production bundle successfully at ${targetDistDir}`);
+      return { distDir: targetDistDir, indexHtmlPath: targetIndexPath, ready: true };
+    }
+  } catch (err) {
+    console.error('[Frontend] Automatic production build failed:', err);
+  }
+
+  return { distDir: targetDistDir, indexHtmlPath: targetIndexPath, ready: false };
+}
+
 async function startServer(): Promise<void> {
   const app = express();
 
@@ -59,8 +106,6 @@ async function startServer(): Promise<void> {
   app.use('/api', apiNotFoundHandler);
 
   // 6. Frontend serving: Vite middleware in development, built dist/ through Express in production
-  const distDir = path.resolve(__dirname, 'dist');
-
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -71,26 +116,40 @@ async function startServer(): Promise<void> {
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else if (fs.existsSync(distDir)) {
-    app.use(
-      express.static(distDir, {
-        maxAge: '1h',
-        setHeaders: (res, filePath) => {
-          if (filePath.endsWith('index.html')) {
-            res.setHeader('Cache-Control', 'no-cache');
-          }
-        },
-      })
-    );
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
   } else {
-    app.get('/', (_req, res) => {
-      res
-        .status(503)
-        .send('Frontend build not found. Run "npm run build" before starting in production mode.');
-    });
+    const frontend = await ensureProductionFrontendBuild();
+
+    if (frontend.ready) {
+      console.log(`[Frontend] Serving production React build from ${frontend.distDir}`);
+      app.use(
+        express.static(frontend.distDir, {
+          maxAge: '1h',
+          index: 'index.html',
+          setHeaders: (res, filePath) => {
+            if (filePath.endsWith('index.html')) {
+              res.setHeader('Cache-Control', 'no-cache');
+            }
+          },
+        })
+      );
+
+      // SPA fallback for client routes (Express automatically supports both GET and HEAD)
+      app.get('*', (_req, res) => {
+        res.setHeader('Cache-Control', 'no-cache');
+        res.sendFile(frontend.indexHtmlPath);
+      });
+    } else {
+      console.error(
+        `[Frontend] Unable to locate or build ${frontend.indexHtmlPath}. Returning HTTP 503 for non-API routes.`
+      );
+      app.get('*', (_req, res) => {
+        res
+          .status(503)
+          .send(
+            'Frontend production build is unavailable. Ensure "npm run build" completes during deployment.'
+          );
+      });
+    }
   }
 
   // 7. Centralized error handling middleware (must be registered last)

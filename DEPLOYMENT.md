@@ -46,7 +46,7 @@ git push -u origin main
 3. Configure the service settings:
    - **Runtime**: `Node`
    - **Branch**: `main`
-   - **Build Command**: `npm install --include=dev && npm run build`
+   - **Build Command**: `npm install && npm run build` *(important: do not leave as `npm install` alone so Vite builds `dist/index.html` during the build phase)*
    - **Start Command**: `npm start`
    - **Health Check Path**: `/api/health`
 4. Add **Environment Variables**:
